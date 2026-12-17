@@ -111,7 +111,7 @@ namespace NanoEdge
                          HasArg("--memtest") || HasArg("--navtest") || HasArg("--m3ctest") ||
                          HasArg("--m4test") || HasArg("--m5test") || HasArg("--m6test") ||
                          HasArg("--m6btest") || HasArg("--m7test") || HasArg("--m8test") ||
-                         HasArg("--m9test") || HasArg("--m10test") || HasArg("--fixtest");
+                         HasArg("--m9test") || HasArg("--m10test") || HasArg("--keytest") || HasArg("--fixtest");
             if (_noPersist)
             {
                 // 自测/截图一律不写用户会话、历史、缩放和下载记录。
@@ -277,7 +277,7 @@ namespace NanoEdge
             return HasArg("--memtest") || HasArg("--navtest") || HasArg("--m3ctest") ||
                    HasArg("--m4test") || HasArg("--m5test") || HasArg("--m6test") ||
                    HasArg("--m6btest") || HasArg("--m7test") || HasArg("--m8test") ||
-                   HasArg("--m9test") || HasArg("--m10test");
+                   HasArg("--m9test") || HasArg("--m10test") || HasArg("--keytest");
         }
 
         private void ApplyPreviewArgs()
@@ -430,6 +430,7 @@ namespace NanoEdge
             _browser.PlaceholderFactory = MakePlaceholder;
             _browser.NavigationDone += OnNavigationDone;
             _browser.LoginUiMessage += OnLoginUiMessage;
+            _browser.HostKeyPressed += OnHostKeyPressed;
             _browser.RestoreCompleted += OnRestoreCompleted;
             _browser.ZoomChanged += (tab, factor) => { if (ReferenceEquals(tab, _active)) UpdateStatus(); };
             _browser.FaviconChanged += tab => RebuildTabStrip();
@@ -654,7 +655,7 @@ namespace NanoEdge
             if (HasArg("--memtest") || HasArg("--navtest") || HasArg("--m3ctest") ||
                 HasArg("--m4test") || HasArg("--m5test") || HasArg("--m6test") ||
                 HasArg("--m6btest") || HasArg("--m7test") || HasArg("--m8test") ||
-                HasArg("--m9test") || HasArg("--m10test") ||
+                HasArg("--m9test") || HasArg("--m10test") || HasArg("--keytest") ||
                 HasArg("--fixtest") || HasArg("--menupreview") || HasArg("--fullscreen"))
             {
                 NewTab();
@@ -3945,6 +3946,10 @@ namespace NanoEdge
             // 两层都放行，页面 JS 才能拿到 keydown 并 preventDefault。
             if (e.Key == Key.F5 && Keyboard.Modifiers == ModifierKeys.None) return;
             if (e.Key == Key.R && Keyboard.Modifiers == ModifierKeys.Control) return;
+            // 焦点在网页里：页面优先的快捷键也放行，由页面 JS 决定要不要接管。
+            var previewKey = Hotkey.NormalizeKey(e.Key, e.SystemKey);
+            if (_browser != null && HostKeys.IsPagePriority(previewKey, Keyboard.Modifiers) &&
+                _browser.IsContentFocused(_active)) return;
             if (HandleShortcut(e.Key, Keyboard.Modifiers, e.SystemKey)) e.Handled = true;
         }
 
@@ -3982,7 +3987,28 @@ namespace NanoEdge
             if (modifiers == ModifierKeys.None &&
                 key != Key.F11 && key != Key.F12 &&
                 !(key == Key.Escape && _immersive)) return;
-            if (HandleShortcut(key, modifiers, Key.None)) handled = true;
+            if (HandlePreprocessShortcut(key, modifiers)) handled = true;
+        }
+
+        // 消息泵层的分发：页面优先的快捷键在网页内容聚焦时放行给页面，
+        // 其余走 HandleShortcut。抽出来是为了自测能直接喂任意修饰组合。
+        internal bool HandlePreprocessShortcut(Key key, ModifierKeys modifiers)
+        {
+            // 焦点在网页内容里：页面优先的快捷键先交给页面（Ctrl+H 批量替换等），
+            // 页面 JS 没 preventDefault 时由注入脚本回传 neHostKey，宿主再执行原动作。
+            if (HostKeys.IsPagePriority(key, modifiers) && _browser != null &&
+                _browser.IsContentFocused(_active)) return false;
+            return HandleShortcut(key, modifiers, Key.None);
+        }
+
+        // 页面没接管（没 preventDefault）的宿主快捷键：走和键盘输入同一条分发。
+        private void OnHostKeyPressed(TabModel tab, string combo)
+        {
+            if (!ReferenceEquals(tab, _active)) return;
+            Key key;
+            ModifierKeys modifiers;
+            if (!HostKeys.TryParse(combo, out key, out modifiers)) return;
+            HandleShortcut(key, modifiers, Key.None);
         }
 
         private void ToggleBookmark()
@@ -4207,6 +4233,13 @@ namespace NanoEdge
             if (HasArg("--m10test"))
             {
                 var test = new M10SelfTest(this);
+                var unused = test.RunAsync();
+                return;
+            }
+
+            if (HasArg("--keytest"))
+            {
+                var test = new KeySelfTest(this);
                 var unused = test.RunAsync();
                 return;
             }

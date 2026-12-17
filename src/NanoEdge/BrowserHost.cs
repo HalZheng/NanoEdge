@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
@@ -129,6 +131,8 @@ namespace NanoEdge
         public event Action<TabModel, double> ZoomChanged;       // 供状态栏显示当前档位
         public event Action<TabModel, string, bool> ProcessFailed;  // tab, message, offerReload
         public event Action<TabModel, string> LoginUiMessage;    // 页面内登录图标/下拉的消息（不是用户脚本）
+        // 页面没有接管某个宿主快捷键（Ctrl+H / Ctrl+D……），由注入脚本回传组合名。
+        public event Action<TabModel, string> HostKeyPressed;
         public event Action BrowserExited;                       // 整个浏览器进程没了
         public Func<TabModel, FrameworkElement> PlaceholderFactory;
 
@@ -138,6 +142,11 @@ namespace NanoEdge
         // 每个 CoreWebView2 当前挂着的注入脚本 id，改动脚本后要先移除再重加。
         private readonly Dictionary<CoreWebView2, List<string>> _injected =
             new Dictionary<CoreWebView2, List<string>>();
+        // 每个 CoreWebView2 一个固定口令：页面伪造 neHostKey 消息时对不上。
+        // 固定在首次 ConfigureAsync 生成，脚本重注册（RefreshScripts）沿用同一个值，
+        // 否则已打开的文档里旧脚本拿着旧口令，快捷键会静默失效。
+        private readonly Dictionary<CoreWebView2, string> _hostKeyTokens =
+            new Dictionary<CoreWebView2, string>();
         // core -> tab：重新注册脚本时要按 tab.IsSecret 决定注不注入登录/重登引导。
         // 存的是 TabModel 引用，就地密封/解封翻转 IsSecret 后无需重建这张表。
         private readonly Dictionary<CoreWebView2, TabModel> _coreTabs =
@@ -355,6 +364,7 @@ namespace NanoEdge
             // 记下 core 属于哪个 tab：RefreshScripts() 重注册脚本时要按 tab.IsSecret 门控，
             // 而 IsSecret 是可以在原标签上就地翻转的，不能缓存成 bool。
             _coreTabs[core] = tab;
+            _hostKeyTokens[core] = HostKeys.NewToken();
             core.Settings.AreDevToolsEnabled = true;
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.Settings.IsStatusBarEnabled = false;
@@ -493,6 +503,12 @@ namespace NanoEdge
                 try
                 {
                     var json = e.WebMessageAsJson ?? "";
+                    // 页面优先快捷键的回传：页面没 preventDefault 时由注入脚本发来。
+                    if (json.IndexOf("\"neHostKey\"", StringComparison.Ordinal) >= 0)
+                    {
+                        OnHostKeyMessage(tab, core, json);
+                        return;
+                    }
                     // 页面内 KeePassXC 图标 / 账号下拉的消息归宿主 UI 层处理。
                     // 它不走用户脚本的 @grant 判定，否则会被当成无权限脚本丢掉。
                     if (json.IndexOf("\"neLogin\"", StringComparison.Ordinal) >= 0)
@@ -737,6 +753,14 @@ namespace NanoEdge
             TabModel owner;
             _coreTabs.TryGetValue(core, out owner);
             var secret = owner != null && owner.IsSecret;
+            // 页面优先快捷键脚本排最前：页面自己的脚本运行前，keydown 监听已经挂好。
+            string hostKeyToken;
+            if (!_hostKeyTokens.TryGetValue(core, out hostKeyToken))
+            {
+                hostKeyToken = HostKeys.NewToken();
+                _hostKeyTokens[core] = hostKeyToken;
+            }
+            sources.Add(HostKeys.Script(hostKeyToken));
             // 语言脚本排在最前：页面自己的脚本、用户脚本读 navigator.language 时
             // 拿到的已经是设置值。system 档返回空串，不注入。
             var languageScript = WebLanguage.Script(_webLanguage);
@@ -769,6 +793,83 @@ namespace NanoEdge
             _injected.Remove(core);
             _languageFilters.Remove(core);
             _coreTabs.Remove(core);
+            _hostKeyTokens.Remove(core);
+        }
+
+        // 页面没接管（没 preventDefault）的宿主快捷键：口令必须对上，页面自己伪造的
+        // neHostKey 消息直接丢弃。只认当前标签，避免切标签后的迟到消息打错目标。
+        private void OnHostKeyMessage(TabModel tab, CoreWebView2 core, string json)
+        {
+            string token;
+            if (!_hostKeyTokens.TryGetValue(core, out token)) return;
+            Dictionary<string, object> msg;
+            try
+            {
+                msg = new System.Web.Script.Serialization.JavaScriptSerializer()
+                    .Deserialize<Dictionary<string, object>>(json);
+            }
+            catch { return; }
+            if (msg == null) return;
+            object comboValue, tokenValue;
+            if (!msg.TryGetValue("neHostKey", out comboValue) ||
+                !msg.TryGetValue("token", out tokenValue)) return;
+            if (!string.Equals(Convert.ToString(tokenValue), token, StringComparison.Ordinal)) return;
+            var combo = Convert.ToString(comboValue);
+            var handler = HostKeyPressed;
+            if (handler != null) handler(tab, combo);
+        }
+
+        // 焦点是否在网页内容里（地址栏、工具栏、内部页都不算）。
+        // WPF 焦点元素在页面聚焦时是 WebView2 控件本身；页面内的输入焦点也可能落在
+        // WebView2 的子窗口上而 WPF 没同步到，再用 Win32 焦点窗口兜一层。
+        public bool IsContentFocused(TabModel tab)
+        {
+            WebView2 view;
+            if (tab == null || !_webviews.TryGetValue(tab.Id, out view) || view == null) return false;
+            if (view.Visibility != Visibility.Visible) return false;
+            try
+            {
+                if (view.IsKeyboardFocusWithin || view.IsKeyboardFocused) return true;
+                if (IsFocusInside(view.Handle)) return true;
+                // 窗口在前台且没有任何 WPF 控件持有键盘焦点：焦点只可能在可见的
+                // WebView2 原生子窗口上（真实点击页面后 WPF 的 FocusedElement 可能是 null）。
+                var window = Window.GetWindow(_host);
+                return window != null && window.IsActive && Keyboard.FocusedElement == null;
+            }
+            catch { return false; }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GUITHREADINFO
+        {
+            public int cbSize;
+            public uint flags;
+            public IntPtr hwndActive, hwndFocus, hwndCapture;
+            public IntPtr hwndMenuOwner, hwndMoveSize, hwndCaret;
+            public NativeRect rcCaret;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO info);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsChild(IntPtr parent, IntPtr child);
+
+        private static bool IsFocusInside(IntPtr parent)
+        {
+            if (parent == IntPtr.Zero) return false;
+            uint pid;
+            var thread = GetWindowThreadProcessId(parent, out pid);
+            if (thread == 0) return false;
+            var info = new GUITHREADINFO { cbSize = Marshal.SizeOf(typeof(GUITHREADINFO)) };
+            if (!GetGUIThreadInfo(thread, ref info) || info.hwndFocus == IntPtr.Zero) return false;
+            return info.hwndFocus == parent || IsChild(parent, info.hwndFocus);
         }
 
         // ---------- 崩溃恢复 ----------
@@ -822,6 +923,7 @@ namespace NanoEdge
             _injected.Clear();
             _coreTabs.Clear();
             _languageFilters.Clear();
+            _hostKeyTokens.Clear();
             foreach (var tab in tabs.ToList())
             {
                 FrameworkElement view;
@@ -1103,6 +1205,7 @@ namespace NanoEdge
             _injected.Clear();
             _coreTabs.Clear();
             _languageFilters.Clear();
+            _hostKeyTokens.Clear();
         }
 
         public void Back(TabModel tab) { NavigateBuiltIn(tab, true); }

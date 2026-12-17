@@ -62,6 +62,7 @@ namespace NanoEdge
                     case "--m8test":
                     case "--m9test":
                     case "--m10test":
+                    case "--keytest":
                     case "--logintest":
                     case "--menupreview":
                     case "--fullscreen":
